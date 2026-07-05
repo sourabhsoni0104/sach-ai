@@ -1,0 +1,6 @@
+flask
+groq
+tavily-python
+requests
+python-dotenv
+gunicorn
