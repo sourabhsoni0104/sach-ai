@@ -1,6 +1,4 @@
-flask
-groq
-tavily-python
-requests
-python-dotenv
-gunicorn
+flask>=3.0
+requests>=2.31
+python-dotenv>=1.0
+gunicorn>=22

@@ -1,186 +1,143 @@
-"""
-Tests for the Flask webhook layer (app.py) - separate from the fact-checking logic itself.
-These confirm the bot replies sensibly to the GET verification handshake, and to empty,
-media-only, short, normal, and error-triggering incoming messages, all without needing real
-API keys or hitting the real Graph API (send_whatsapp_message is mocked throughout).
-
-Run with plain Python:
-    python test_app.py
-"""
-
+"""Webhook, storage and web page tests. Nothing here touches the network."""
 import hashlib
 import hmac
 import json
-import os
+import time
 
-os.environ.setdefault("GROQ_API_KEY", "test-key-for-local-tests-only")
-os.environ.setdefault("WHATSAPP_TOKEN", "test-token-for-local-tests-only")
-os.environ.setdefault("WHATSAPP_PHONE_NUMBER_ID", "123456")
-os.environ.setdefault("WHATSAPP_VERIFY_TOKEN", "verify-me")
+import pytest
 
-from unittest.mock import patch  # noqa: E402
+import app as bot
+import fact_checker as fc
+import store as store_module
+from store import Store, fingerprint
 
-import app as bot_app  # noqa: E402
-
-
-def _incoming_payload(body=None, msg_type="text", sender="15551234567"):
-    """Build a minimal Meta Cloud API webhook payload for an incoming message."""
-    message = {"from": sender, "type": msg_type}
-    if msg_type == "text":
-        message["text"] = {"body": body if body is not None else ""}
-    return {
-        "entry": [
-            {
-                "changes": [
-                    {"value": {"messages": [message]}}
-                ]
-            }
-        ]
-    }
+RESULT = fc.Result("LIKELY_FALSE", "Debunked.", claim="A claim")
 
 
-def _post(client, **kwargs):
-    return client.post("/whatsapp", json=_incoming_payload(**kwargs))
+class Inline:
+    """Runs background jobs immediately."""
+    def submit(self, fn, *args):
+        fn(*args)
 
 
-def test_health_check():
-    client = bot_app.app.test_client()
-    resp = client.get("/")
-    assert resp.status_code == 200
-    print("test_health_check passed")
+@pytest.fixture
+def sent(monkeypatch):
+    out = []
+    monkeypatch.setenv("WHATSAPP_VERIFY_TOKEN", "tok")
+    monkeypatch.setenv("WHATSAPP_APP_SECRET", "secret")
+    monkeypatch.delenv("ALLOW_UNSIGNED", raising=False)
+    monkeypatch.setattr(bot, "store", Store())
+    monkeypatch.setattr(bot, "workers", Inline())
+    monkeypatch.setattr(bot, "sender_limit", bot.RateLimiter(15, 600))
+    monkeypatch.setattr(bot, "web_limit", bot.RateLimiter(2, 600))
+    monkeypatch.setattr(bot, "show_typing", lambda mid: None)
+    monkeypatch.setattr(bot, "send", lambda to, body, reply_to=None: out.append(body) or True)
+    monkeypatch.setattr(fc, "analyse", lambda text: RESULT)
+    return out
 
 
-def test_webhook_verification_succeeds_with_correct_token():
-    client = bot_app.app.test_client()
-    resp = client.get(
-        "/whatsapp",
-        query_string={
-            "hub.mode": "subscribe",
-            "hub.verify_token": "verify-me",
-            "hub.challenge": "12345",
-        },
-    )
-    assert resp.status_code == 200
-    assert resp.data == b"12345"
-    print("test_webhook_verification_succeeds_with_correct_token passed")
+def message(mid="m1", type="text", **part):
+    return {"from": "911234567890", "id": mid, "type": type, type: part}
 
 
-def test_webhook_verification_fails_with_wrong_token():
-    client = bot_app.app.test_client()
-    resp = client.get(
-        "/whatsapp",
-        query_string={
-            "hub.mode": "subscribe",
-            "hub.verify_token": "wrong-token",
-            "hub.challenge": "12345",
-        },
-    )
-    assert resp.status_code == 403
-    print("test_webhook_verification_fails_with_wrong_token passed")
+def post(*messages, secret="secret"):
+    raw = json.dumps({"entry": [{"changes": [{"value": {"messages": list(messages)}}]}]}).encode()
+    sig = "sha256=" + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
+    return bot.app.test_client().post("/whatsapp", data=raw, content_type="application/json",
+                                      headers={"X-Hub-Signature-256": sig})
 
 
-@patch("app.send_whatsapp_message")
-def test_empty_message_gets_welcome(mock_send):
-    client = bot_app.app.test_client()
-    _post(client, body="")
-    mock_send.assert_called_once()
-    assert "Forward Fact-Check" in mock_send.call_args[0][1]
-    print("test_empty_message_gets_welcome passed")
+@pytest.mark.parametrize("token,status", [("tok", 200), ("wrong", 403), ("", 403)])
+def test_verification(sent, token, status):
+    r = bot.app.test_client().get("/whatsapp", query_string={"hub.mode": "subscribe", "hub.verify_token": token, "hub.challenge": "1"})
+    assert r.status_code == status
 
 
-@patch("app.send_whatsapp_message")
-def test_media_only_message_asks_for_text(mock_send):
-    client = bot_app.app.test_client()
-    _post(client, msg_type="image")
-    mock_send.assert_called_once()
-    assert "read text right now" in mock_send.call_args[0][1]
-    print("test_media_only_message_asks_for_text passed")
+def test_unset_verify_token_never_matches(sent, monkeypatch):
+    monkeypatch.setenv("WHATSAPP_VERIFY_TOKEN", "")
+    assert bot.app.test_client().get("/whatsapp?hub.mode=subscribe&hub.verify_token=").status_code == 403
 
 
-@patch("app.send_whatsapp_message")
-def test_short_message_rejected(mock_send):
-    client = bot_app.app.test_client()
-    _post(client, body="hi")
-    mock_send.assert_called_once()
-    assert "too short" in mock_send.call_args[0][1]
-    print("test_short_message_rejected passed")
+def test_forged_or_unsigned_webhooks_are_rejected(sent, monkeypatch):
+    assert post(message(body="a long enough claim"), secret="other").status_code == 403
+    monkeypatch.setenv("WHATSAPP_APP_SECRET", "")
+    assert post(message(body="a long enough claim")).status_code == 403
+    assert sent == []
 
 
-@patch("app.check_message", return_value="✅ *Verified True*\n\nLooks accurate.")
-@patch("app.send_whatsapp_message")
-def test_normal_message_returns_verdict(mock_send, mock_check):
-    client = bot_app.app.test_client()
-    _post(client, body="The Reserve Bank of India is headquartered in Mumbai")
-    mock_check.assert_called_once()
-    mock_send.assert_called_once()
-    assert "Verified True" in mock_send.call_args[0][1]
-    print("test_normal_message_returns_verdict passed")
+def test_claim_gets_a_verdict_once_even_if_delivered_twice(sent):
+    post(message(body="a long enough claim"))
+    post(message(body="a long enough claim"))
+    assert len(sent) == 1 and "Likely False" in sent[0]
 
 
-@patch("app.check_message", side_effect=RuntimeError("boom"))
-@patch("app.send_whatsapp_message")
-def test_internal_error_is_handled_gracefully(mock_send, mock_check):
-    client = bot_app.app.test_client()
-    resp = _post(client, body="Some claim that triggers an internal error")
-    assert resp.status_code == 200
-    mock_send.assert_called_once()
-    assert "went wrong" in mock_send.call_args[0][1]
-    print("test_internal_error_is_handled_gracefully passed")
+def test_every_message_in_a_batch_is_answered(sent):
+    post(message("a", body="first long claim"), message("b", body="second long claim"))
+    assert len(sent) == 2
 
 
-@patch("app.send_whatsapp_message")
-def test_status_callback_is_ignored(mock_send):
-    """Delivery/read receipts have no 'messages' key - should be a no-op, not an error."""
-    client = bot_app.app.test_client()
-    resp = client.post(
-        "/whatsapp",
-        json={"entry": [{"changes": [{"value": {"statuses": [{"status": "delivered"}]}}]}]},
-    )
-    assert resp.status_code == 200
-    mock_send.assert_not_called()
-    print("test_status_callback_is_ignored passed")
+@pytest.mark.parametrize("body,expect", [("", "Forward Fact-Check"), ("Hello!", "Forward Fact-Check"), ("why", "too short")])
+def test_short_messages(sent, body, expect):
+    post(message(body=body))
+    assert expect in sent[0]
 
 
-@patch("app.send_whatsapp_message")
-def test_signature_required_when_secret_configured(mock_send):
-    """If WHATSAPP_APP_SECRET is set, an unsigned/wrongly-signed POST must be rejected."""
-    client = bot_app.app.test_client()
-    with patch.object(bot_app, "WHATSAPP_APP_SECRET", "test-secret"):
-        resp = _post(client, body="This request has no signature header at all")
-    assert resp.status_code == 403
-    mock_send.assert_not_called()
-    print("test_signature_required_when_secret_configured passed")
+def test_image_and_audio_are_read(sent, monkeypatch):
+    seen = []
+    monkeypatch.setattr(bot, "download_media", lambda mid: (b"x", "image/jpeg"))
+    monkeypatch.setattr(fc, "read_image", lambda *a: "text in picture")
+    monkeypatch.setattr(fc, "transcribe", lambda *a: "words in the voice note")
+    monkeypatch.setattr(fc, "analyse", lambda text: seen.append(text) or RESULT)
+    post(message("a", "image", id="1", caption="share this"), message("b", "audio", id="2"), message("c", "sticker", id="3"))
+    assert seen == ["share this\ntext in picture", "words in the voice note"]
+    assert "I can check text" in sent[2]
 
 
-@patch("app.check_message", return_value="✅ *Verified True*\n\nLooks accurate.")
-@patch("app.send_whatsapp_message")
-def test_valid_signature_is_accepted(mock_send, mock_check):
-    client = bot_app.app.test_client()
-    secret = "test-secret"
-    body = json.dumps(_incoming_payload(body="The Reserve Bank of India is in Mumbai")).encode()
-    signature = "sha256=" + hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
-    with patch.object(bot_app, "WHATSAPP_APP_SECRET", secret):
-        resp = client.post(
-            "/whatsapp",
-            data=body,
-            content_type="application/json",
-            headers={"X-Hub-Signature-256": signature},
-        )
-    assert resp.status_code == 200
-    mock_send.assert_called_once()
-    print("test_valid_signature_is_accepted passed")
+@pytest.mark.parametrize("error,expect", [(RuntimeError("x"), "went wrong"), (fc.ServiceError("x"), "try again"), (fc.SetupError("x"), "not set up")])
+def test_errors_still_get_a_reply(sent, monkeypatch, error, expect):
+    def fail(text):
+        raise error
+    monkeypatch.setattr(fc, "analyse", fail)
+    assert post(message(body="a long enough claim")).status_code == 200
+    assert expect in sent[0]
 
 
-if __name__ == "__main__":
-    test_health_check()
-    test_webhook_verification_succeeds_with_correct_token()
-    test_webhook_verification_fails_with_wrong_token()
-    test_empty_message_gets_welcome()
-    test_media_only_message_asks_for_text()
-    test_short_message_rejected()
-    test_normal_message_returns_verdict()
-    test_internal_error_is_handled_gracefully()
-    test_status_callback_is_ignored()
-    test_signature_required_when_secret_configured()
-    test_valid_signature_is_accepted()
-    print("\nAll app tests passed! ✅")
+def test_sender_is_rate_limited(sent, monkeypatch):
+    monkeypatch.setattr(bot, "sender_limit", bot.RateLimiter(1, 600))
+    post(message("a", body="first long claim"), message("b", body="second long claim"))
+    assert "a lot of messages" in sent[1]
+
+
+@pytest.mark.parametrize("body", [b"[]", b"null", b'{"entry":[{"changes":[{"value":{"statuses":[{}]}}]}]}', b"{bad"])
+def test_other_payloads_are_ignored(sent, monkeypatch, body):
+    monkeypatch.setenv("WHATSAPP_APP_SECRET", "")
+    monkeypatch.setenv("ALLOW_UNSIGNED", "1")
+    r = bot.app.test_client().post("/whatsapp", data=body, content_type="application/json")
+    assert r.status_code == 200 and sent == []
+
+
+def test_web_is_off_by_default_and_limited_when_on(sent, monkeypatch):
+    client = bot.app.test_client()
+    monkeypatch.delenv("ENABLE_WEB", raising=False)
+    assert client.post("/api/check", json={"text": "a long enough claim"}).status_code == 404
+    monkeypatch.setenv("ENABLE_WEB", "1")
+    assert b"Check it before" in client.get("/").data
+    assert client.post("/api/check", json=["x"]).status_code == 400
+    codes = [client.post("/api/check", json={"text": "a long enough claim"}) for _ in range(3)]
+    assert [c.status_code for c in codes] == [200, 200, 429]
+    assert codes[0].json["label"].startswith("Likely False")
+
+
+def test_cache_ignores_decoration_and_expires(monkeypatch):
+    s = Store()
+    s.save("Hot water CURES covid!! 🙏", RESULT)
+    assert s.cached("hot water   cures covid") == RESULT
+    assert s.stats() == {"checks": 2, "by_verdict": {"LIKELY_FALSE": 2}}
+    now = time.time()
+    monkeypatch.setattr(store_module.time, "time", lambda: now + 8 * 86400)
+    assert s.cached("hot water cures covid") is None
+
+
+def test_fingerprint_keeps_numbers_and_hindi_apart():
+    assert fingerprint("Rs 100") != fingerprint("Rs 1000")
+    assert fingerprint("कि") != fingerprint("की")

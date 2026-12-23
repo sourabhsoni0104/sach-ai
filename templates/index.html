@@ -1,0 +1,112 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Forward Fact-Check</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Anek+Devanagari:wght@400;600;800&display=swap" rel="stylesheet">
+<style>
+:root{--wall:#0c5c50;--deep:#07382f;--mine:#d6f8c6;--bot:#fff;--ink:#10231e;--muted:#4c625b;--red:#c8102e;--green:#0a7d3c;--amber:#a35200;--blue:#1b55b8}
+*{box-sizing:border-box;min-width:0}[hidden]{display:none!important}
+body{margin:0;min-height:100dvh;background:var(--wall);color:#fff;font:17px/1.5 'Anek Devanagari',system-ui,sans-serif;overflow-x:clip}
+:focus-visible{outline:3px solid #ffd84a;outline-offset:2px}
+main{max-width:1180px;margin:auto;padding:clamp(28px,6vw,72px) max(5vw,16px);display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.05fr);gap:clamp(28px,5vw,72px);align-items:center}
+h1{font-size:clamp(2.5rem,6vw,4.2rem);font-weight:800;line-height:1;margin:0 0 16px;text-wrap:balance}
+.lead{font-size:1.2rem;margin:0 0 24px;max-width:30em}
+textarea{width:100%;min-height:132px;padding:16px;font:inherit;color:var(--ink);background:#fff;border:0;border-radius:16px;resize:vertical}
+label{display:block;font-weight:600;margin-bottom:8px}
+button{font:inherit;font-weight:600;min-height:48px;cursor:pointer;border:0;border-radius:14px;padding:4px 20px}
+.go{background:#ffd84a;color:var(--ink);font-weight:800;font-size:1.1rem;margin-top:12px;width:100%}
+.go:disabled{opacity:.7;cursor:wait}
+.try{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+.try button{background:var(--deep);color:#fff;text-align:left}
+.phone{background:#e9dfd2;border-radius:30px;border:10px solid var(--deep);min-height:520px;padding:22px 16px;display:flex;flex-direction:column;gap:16px;color:var(--ink);box-shadow:14px 16px 0 rgba(0,0,0,.18)}
+.bubble{position:relative;border-radius:16px;padding:12px 16px;max-width:88%;overflow-wrap:anywhere}
+.mine{align-self:flex-end;background:var(--mine);border-top-right-radius:0;white-space:pre-wrap;padding-bottom:16px}
+.mine small{display:flex;gap:6px;align-items:center;color:var(--muted);font-size:.86rem;font-style:italic}
+.mine svg{width:16px;height:16px;fill:var(--muted)}
+.bot{align-self:flex-start;background:var(--bot);border-top-left-radius:0}
+.bot p{margin:0 0 10px}.bot p:last-child{margin:0}
+.bot ul{list-style:none;margin:10px 0;padding:0;display:grid;gap:8px}
+.bot li a{display:block;background:#f1f4f2;border-radius:10px;padding:10px 12px;color:var(--ink);text-decoration:none}
+.bot li a:hover{background:#e2e9e5}
+.bot li b{display:block;line-height:1.3}.bot li span,.quiet{color:var(--muted);font-size:.92rem}
+.stamp{align-self:center;color:var(--c);border:5px solid var(--c);border-radius:12px;padding:8px 18px 4px;font-size:clamp(1.3rem,3.4vw,1.8rem);font-weight:800;line-height:1.1;text-align:center;transform:rotate(-6deg);margin:-6px 0 2px;background:rgba(255,255,255,.55);animation:hit .3s ease-out}
+@keyframes hit{from{transform:rotate(-6deg) scale(2.2);opacity:0}}
+.hate{color:var(--red);font-weight:600}
+.dots{display:flex;gap:6px;padding:4px 0}.dots i{width:9px;height:9px;border-radius:50%;background:var(--muted);animation:dot 1s infinite}.dots i:nth-child(2){animation-delay:.15s}.dots i:nth-child(3){animation-delay:.3s}
+@keyframes dot{50%{opacity:.25}}
+@media(max-width:860px){main{grid-template-columns:minmax(0,1fr)}.phone{min-height:380px;scroll-margin-top:12px}}
+@media(prefers-reduced-motion:reduce){.stamp,.dots i{animation:none}}
+</style>
+</head>
+<body>
+<main>
+  <div>
+    <h1>Check it before you forward it</h1>
+    <p class="lead">Paste a message in Hindi or English. You get a verdict, the reason, and the sources behind it.</p>
+    <form id="form">
+      <label for="text">The message you received</label>
+      <textarea id="text" maxlength="3000" minlength="8" required></textarea>
+      <button class="go" id="go">Check message</button>
+    </form>
+    <div class="try" id="try" aria-label="Examples"></div>
+  </div>
+  <div class="phone" id="chat" aria-live="polite">
+    <div class="bubble bot"><p>Send me anything that looks suspicious: a miracle cure, a shocking headline, a free phone.</p><p class="quiet">If I cannot find good evidence, I will say so instead of guessing.</p></div>
+  </div>
+</main>
+<script>
+{
+const $ = (id) => document.getElementById(id);
+const el = (tag, text, cls) => { const n = document.createElement(tag); if (text) n.textContent = text; if (cls) n.className = cls; return n; };
+const COLOUR = { VERIFIED_TRUE: '--green', LIKELY_FALSE: '--red', NEEDS_CONTEXT: '--blue', UNVERIFIED: '--amber' };
+const HI = { hate: 'यह संदेश लोगों के एक समूह को निशाना बनाता है। इसे आगे न भेजें।', foot: 'यह स्वचालित जाँच है। ज़रूरी बातों की पुष्टि खुद भी करें।' };
+const EN = { hate: 'This message also targets a group of people. It is worth not forwarding, whatever the facts.', foot: 'Automated check. Please verify anything important yourself.' };
+for (const [name, text] of [['Free phone offer', 'Forward this message to 10 people and win a free iPhone today!'], ['गर्म पानी का इलाज', 'गर्म पानी पीने से कोरोना ठीक हो जाता है, सबको भेजें।'], ['Old news', 'The government will ban all ₹500 notes from tomorrow.']]) {
+  const b = el('button', name); b.type = 'button';
+  b.onclick = () => { $('text').value = text; $('text').focus(); };
+  $('try').append(b);
+}
+$('form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const text = $('text').value.trim();
+  const mine = el('div', '', 'bubble mine'), tag = el('small');
+  tag.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 5l8 7-8 7v-4C7 15 4 17 2 20c0-6 4-11 11-11z"/></svg>Forwarded';
+  mine.append(tag, text);
+  const wait = el('div', '', 'bubble bot'); wait.innerHTML = '<span class="quiet">Looking for fact-checks</span><div class="dots"><i></i><i></i><i></i></div>';
+  $('chat').replaceChildren(mine, wait);
+  if (matchMedia('(max-width:860px)').matches) $('chat').scrollIntoView();
+  $('go').disabled = true; $('go').textContent = 'Checking...';
+  let data;
+  try {
+    const res = await fetch('api/check', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    data = await res.json();
+  } catch { data = { error: 'Could not reach the server. Check your connection and try again.' }; }
+  const reply = el('div', '', 'bubble bot');
+  if (data.error) reply.append(el('p', data.error, 'hate'));
+  else {
+    const words = data.language === 'hi' ? HI : EN;
+    const stamp = el('div', data.label, 'stamp'); stamp.style.setProperty('--c', `var(${COLOUR[data.verdict] || '--amber'})`);
+    mine.after(stamp);
+    reply.append(el('p', data.explanation));
+    if (data.hate_speech) reply.append(el('p', words.hate, 'hate'));
+    if (data.sources.length) {
+      const list = el('ul');
+      for (const s of data.sources) {
+        const a = el('a'), li = el('li'); a.target = '_blank'; a.rel = 'noopener nofollow';
+        if (/^https?:/.test(s.url)) a.href = s.url;
+        a.append(el('b', s.title || s.url), el('span', s.publisher + (s.rating ? `, rated “${s.rating}”` : ''))); li.append(a); list.append(li);
+      }
+      reply.append(list);
+    }
+    reply.append(el('p', words.foot, 'quiet'));
+  }
+  wait.replaceWith(reply);
+  $('go').disabled = false; $('go').textContent = 'Check message';
+});
+}
+</script>
+</body>
+</html>

@@ -1,107 +1,110 @@
-"""
-Sanity tests for fact_checker.py that run WITHOUT real API keys or network access, by mocking
-the external calls (Google Fact Check API, Tavily, Groq). Use this to confirm the logic works
-before you've even set up any accounts.
+"""Runs offline: every external call is replaced."""
+import json
 
-Run with plain Python:
-    python test_fact_checker.py
-Or with pytest, if installed:
-    python -m pytest test_fact_checker.py -v
-"""
+import pytest
 
-import os
+import fact_checker as fc
 
-os.environ.setdefault("GROQ_API_KEY", "test-key-for-local-tests-only")
-
-from unittest.mock import patch  # noqa: E402
-
-import fact_checker  # noqa: E402
+BOOM = fc.Source("BOOM", "No, hot water does not cure COVID", "https://boom.example/1", "fact-check", "False")
 
 
-def test_parses_likely_false_verdict():
-    raw = (
-        "VERDICT: LIKELY_FALSE\n"
-        "HATE_SPEECH: NO\n"
-        "EXPLANATION: This matches a known forward-for-reward hoax pattern."
-    )
-    verdict, hate_speech, explanation = fact_checker._parse_llm_output(raw)
-    assert verdict == "LIKELY_FALSE"
-    assert hate_speech is False
-    assert "hoax" in explanation.lower()
-    print("test_parses_likely_false_verdict passed")
+def judge(**over):
+    return {"verdict": "UNVERIFIED", "basis": "none", "sources": [], "hate_speech": False,
+            "explanation": "Nothing found.", **over}
 
 
-def test_parses_hate_speech_flag():
-    raw = (
-        "VERDICT: UNVERIFIED\n"
-        "HATE_SPEECH: YES\n"
-        "EXPLANATION: Contains dehumanizing language about a religious group."
-    )
-    verdict, hate_speech, explanation = fact_checker._parse_llm_output(raw)
-    assert verdict == "UNVERIFIED"
-    assert hate_speech is True
-    print("test_parses_hate_speech_flag passed")
+@pytest.fixture
+def pipeline(monkeypatch):
+    """Call with the judge's answer and the available sources; returns a runner."""
+    monkeypatch.setenv("GROQ_API_KEY", "k")
+    prompts = []
+
+    def setup(answer, sources=(), read=None):
+        replies = [read or {"claim": "Hot water cures COVID", "query_en": "hot water covid", "language": "en"}, answer]
+
+        def fake(model, system, user, schema):
+            prompts.append(user)
+            return replies.pop(0)
+        monkeypatch.setattr(fc, "_ask_json", fake)
+        monkeypatch.setattr(fc, "gather", lambda *a: list(sources))
+        return prompts
+    return setup
 
 
-def test_falls_back_gracefully_on_malformed_output():
-    raw = "I'm not sure how to answer that."
-    verdict, hate_speech, explanation = fact_checker._parse_llm_output(raw)
-    assert verdict == "UNVERIFIED"  # safe default when the model doesn't follow the format
-    assert hate_speech is False
-    print("test_falls_back_gracefully_on_malformed_output passed")
+def test_cited_verdict_shows_only_the_cited_source(pipeline):
+    other = fc.Source("AFP", "Unrelated", "https://afp.example/2", "fact-check")
+    pipeline(judge(verdict="LIKELY_FALSE", basis="sources", sources=[2], explanation="Debunked."), [other, BOOM])
+    reply = fc.check_message("Drinking hot water cures COVID")
+    assert "Likely False" in reply and "BOOM (False)" in reply and "boom.example" in reply
+    assert "afp.example" not in reply
 
 
-@patch("fact_checker.search_web_context", return_value=[])
-@patch("fact_checker.search_google_fact_check", return_value=[])
-@patch("fact_checker._call_groq")
-def test_check_message_end_to_end(mock_groq, mock_fc, mock_web):
-    mock_groq.return_value = (
-        "VERDICT: UNVERIFIED\nHATE_SPEECH: NO\nEXPLANATION: No supporting evidence found either way."
-    )
-    reply = fact_checker.check_message("Drinking bleach cures the flu")
-    assert "Unverified" in reply
-    assert "No supporting evidence" in reply
-    print("test_check_message_end_to_end passed")
+@pytest.mark.parametrize("verdict", ["VERIFIED_TRUE", "LIKELY_FALSE", "NEEDS_CONTEXT"])
+def test_verdict_with_invented_source_becomes_unverified(pipeline, verdict):
+    pipeline(judge(verdict=verdict, basis="sources", sources=[7, 0, -1], explanation="Source 7 says so."), [BOOM])
+    result = fc.analyse("some claim here")
+    assert result.verdict == "UNVERIFIED" and result.sources == []
+    assert "Source 7" not in result.explanation
 
 
-@patch("fact_checker.search_web_context", return_value=[])
-@patch("fact_checker.search_google_fact_check")
-@patch("fact_checker._call_groq")
-def test_check_message_includes_source_link(mock_groq, mock_fc, mock_web):
-    mock_fc.return_value = [
-        {
-            "claimReview": [
-                {
-                    "publisher": {"name": "BOOM"},
-                    "textualRating": "False",
-                    "url": "https://example.com/fact-check",
-                }
-            ]
-        }
-    ]
-    mock_groq.return_value = "VERDICT: LIKELY_FALSE\nHATE_SPEECH: NO\nEXPLANATION: Debunked by fact-checkers."
-    reply = fact_checker.check_message("Some viral hoax claim")
-    assert "example.com/fact-check" in reply
-    assert "BOOM" in reply
-    print("test_check_message_includes_source_link passed")
+def test_hoax_pattern_needs_no_source_but_cannot_prove_truth():
+    assert fc.enforce(judge(verdict="LIKELY_FALSE", basis="hoax_pattern"), [])[0] == "LIKELY_FALSE"
+    assert fc.enforce(judge(verdict="VERIFIED_TRUE", basis="hoax_pattern"), [])[0] == "UNVERIFIED"
+    assert fc.enforce(judge(verdict="SURE"), [])[0] == "UNVERIFIED"
 
 
-def test_missing_groq_key_gives_friendly_setup_message():
-    original = fact_checker.GROQ_API_KEY
-    fact_checker.GROQ_API_KEY = ""
-    try:
-        reply = fact_checker.check_message("Any claim")
-        assert "Setup incomplete" in reply
-    finally:
-        fact_checker.GROQ_API_KEY = original
-    print("test_missing_groq_key_gives_friendly_setup_message passed")
+def test_hindi_reply_and_hate_speech_flag(pipeline):
+    pipeline(judge(hate_speech=True, explanation="पुष्टि नहीं हुई।"), read={"claim": "दावा", "query_en": "x", "language": "hi"})
+    reply = fc.check_message("यह एक लंबा दावा है")
+    assert "पुष्टि नहीं हुई — सावधान रहें" in reply and "🚫 यह संदेश" in reply
 
 
-if __name__ == "__main__":
-    test_parses_likely_false_verdict()
-    test_parses_hate_speech_flag()
-    test_falls_back_gracefully_on_malformed_output()
-    test_check_message_end_to_end()
-    test_check_message_includes_source_link()
-    test_missing_groq_key_gives_friendly_setup_message()
-    print("\nAll tests passed! ✅")
+def test_message_without_a_claim_is_not_searched(pipeline, monkeypatch):
+    pipeline(judge(), read={"claim": "", "query_en": "", "language": "en"})
+    monkeypatch.setattr(fc, "gather", lambda *a: pytest.fail("should not search"))
+    assert fc.analyse("good morning everyone").verdict == "UNVERIFIED"
+
+
+def test_gather_merges_duplicates_and_keeps_fact_checks_first(monkeypatch):
+    web = fc.Source("bbc.com", "t", "https://bbc.example", "web")
+    monkeypatch.setattr(fc, "search_fact_checks", lambda q: [BOOM])
+    monkeypatch.setattr(fc, "search_web", lambda q: [web, BOOM])
+    assert fc.gather("a", "b") == [BOOM, web]
+
+
+def test_missing_key_gives_setup_message(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "")
+    assert "Setup incomplete" in fc.check_message("Any claim at all")
+
+
+class Reply:
+    def __init__(self, status, body=None, headers=None):
+        self.status_code, self.ok, self.body, self.headers, self.text = status, status < 400, body, headers or {}, "no"
+
+    def json(self):
+        return self.body
+
+    def raise_for_status(self):
+        if not self.ok:
+            raise fc.requests.HTTPError("https://x/?key=SECRET")
+
+
+def test_rate_limit_is_retried(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "k")
+    replies = [Reply(429, headers={"retry-after": "0"}),
+               Reply(200, {"choices": [{"message": {"content": json.dumps({"a": 1})}}]})]
+    monkeypatch.setattr(fc.requests, "post", lambda *a, **k: replies.pop(0))
+    assert fc._ask_json("m", "s", "u", {}) == {"a": 1}
+
+
+def test_search_failure_never_logs_the_key(monkeypatch, caplog):
+    monkeypatch.setenv("GOOGLE_FACT_CHECK_API_KEY", "SECRET")
+    monkeypatch.setattr(fc.requests, "get", lambda *a, **k: Reply(500))
+    assert fc.search_fact_checks("x") == []
+    assert "failed" in caplog.text and "SECRET" not in caplog.text
+
+
+def test_upstream_failure_is_a_polite_reply(monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "k")
+    monkeypatch.setattr(fc.requests, "post", lambda *a, **k: Reply(500))
+    assert "try again" in fc.check_message("Some claim to check")
